@@ -17,7 +17,6 @@ import {
   Trash2,
   Menu,
   ChevronLeft,
-  Sparkles,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
@@ -25,7 +24,7 @@ export default function Chat() {
   const { token, user, logout } = useAuth();
   const accountEmail = user?.email || user?.sub || '';
 
-  // Active chat state
+  // Active conversation thread state
   const [activeSessionId, setActiveSessionId] = useState(() => {
     return localStorage.getItem(`tw_active_session_${accountEmail}`) || `s_${Date.now()}`;
   });
@@ -50,13 +49,13 @@ export default function Chat() {
       const res = await client.get('/wallet/balance');
       setBalancePaise(res.data.balance_paise ?? res.data.balance ?? 0);
     } catch {
-      // Silently fail — balance stays at last known value
+      // Silently fail
     }
   }, []);
 
   // 2. Fetch conversation sessions
   const fetchSessions = useCallback(async () => {
-    if (!accountEmail) return;
+    if (!accountEmail) return [];
     try {
       const res = await client.get('/chat/sessions');
       if (Array.isArray(res.data) && res.data.length > 0) {
@@ -68,7 +67,6 @@ export default function Chat() {
       console.warn('Backend sessions fetch failed, using local cache', err);
     }
 
-    // Fallback: restore from account-scoped cache
     try {
       const cached = JSON.parse(localStorage.getItem(`tw_sessions_${accountEmail}`) || '[]');
       if (Array.isArray(cached) && cached.length > 0) {
@@ -79,12 +77,12 @@ export default function Chat() {
     return [];
   }, [accountEmail]);
 
-  // 3. Fetch messages for active session
+  // 3. Fetch messages for a specific session
   const fetchSessionMessages = useCallback(async (sessionId) => {
     if (!accountEmail || !sessionId) return;
     try {
       const res = await client.get(`/chat/history?session_id=${sessionId}`);
-      if (Array.isArray(res.data)) {
+      if (Array.isArray(res.data) && res.data.length > 0) {
         const formatted = res.data.map((m) => ({
           id: m.id,
           role: m.role,
@@ -112,24 +110,24 @@ export default function Chat() {
     } catch {}
   }, [accountEmail]);
 
-  // Initial load
+  // Initial load effect — runs only on accountEmail change
   useEffect(() => {
     fetchBalance();
     fetchSessions().then((loadedSessions) => {
-      // If we have an active session, load its messages
-      const currentId = localStorage.getItem(`tw_active_session_${accountEmail}`) || activeSessionId;
-      if (currentId) {
-        setActiveSessionId(currentId);
-        fetchSessionMessages(currentId);
-      } else if (loadedSessions && loadedSessions.length > 0) {
-        const firstId = loadedSessions[0].session_id;
-        setActiveSessionId(firstId);
-        fetchSessionMessages(firstId);
+      const stored = localStorage.getItem(`tw_active_session_${accountEmail}`);
+      let targetId = stored;
+      if (!targetId && loadedSessions && loadedSessions.length > 0) {
+        targetId = loadedSessions[0].session_id;
       }
+      if (!targetId) {
+        targetId = `s_${Date.now()}`;
+      }
+      setActiveSessionId(targetId);
+      fetchSessionMessages(targetId);
     });
-  }, [fetchBalance, fetchSessions, fetchSessionMessages, accountEmail, activeSessionId]);
+  }, [accountEmail, fetchBalance, fetchSessions, fetchSessionMessages]);
 
-  // Keep track of active session in storage
+  // Save active session ID
   useEffect(() => {
     if (accountEmail && activeSessionId) {
       localStorage.setItem(`tw_active_session_${accountEmail}`, activeSessionId);
@@ -147,12 +145,18 @@ export default function Chat() {
   // Start new conversation thread
   const startNewChat = () => {
     if (isStreaming) return;
+
+    // If current conversation is already blank, simply focus textarea
+    if (messages.length === 0) {
+      textareaRef.current?.focus();
+      return;
+    }
+
     const newId = `s_${Date.now()}`;
     setActiveSessionId(newId);
     setMessages([]);
     setInputText('');
 
-    // Prepend placeholder thread
     const newSession = {
       session_id: newId,
       title: 'New Conversation',
@@ -164,11 +168,18 @@ export default function Chat() {
     if (accountEmail) {
       localStorage.setItem(`tw_active_session_${accountEmail}`, newId);
     }
+    textareaRef.current?.focus();
   };
 
   // Switch to an existing thread
   const switchSession = (sessionId) => {
     if (isStreaming || sessionId === activeSessionId) return;
+
+    // Clean up empty placeholder session if switching away before sending anything
+    if (messages.length === 0) {
+      setSessions((prev) => prev.filter((s) => s.session_id !== activeSessionId || s.message_count > 0));
+    }
+
     setActiveSessionId(sessionId);
     fetchSessionMessages(sessionId);
   };
@@ -246,7 +257,7 @@ export default function Chat() {
     setMessages((prev) => [...prev, userMsg, assistantMsg]);
     setIsStreaming(true);
 
-    // Update session title if this is the first prompt in the thread
+    // Update or create session entry with prompt preview title
     setSessions((prev) => {
       const idx = prev.findIndex((s) => s.session_id === currentSessionId);
       const titleSnippet = text.length > 40 ? text.slice(0, 40) + '...' : text;
@@ -278,10 +289,13 @@ export default function Chat() {
       }
     });
 
-    const history = [...messages, userMsg].map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
+    // Clean prior message history for LLM (filter errors and empty messages)
+    const history = messages
+      .filter((m) => !m.isError && m.content)
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
 
     try {
       const response = await fetch('/api/chat/stream', {
@@ -294,7 +308,7 @@ export default function Chat() {
           prompt: text,
           session_id: currentSessionId,
           model: selectedModel === 'auto' ? null : selectedModel,
-          chat_history: history.slice(0, -1),
+          chat_history: history,
         }),
       });
 
@@ -387,6 +401,7 @@ export default function Chat() {
     } finally {
       setIsStreaming(false);
       fetchBalance();
+      fetchSessions();
       setMessages((current) => {
         if (accountEmail && current.length > 0) {
           try {
@@ -409,7 +424,7 @@ export default function Chat() {
 
   return (
     <div className="flex h-screen overflow-hidden" style={{ background: 'var(--bg)' }}>
-      {/* ── DESKTOP COLLAPSIBLE SIDEBAR (Threads & Navigation) ── */}
+      {/* ── DESKTOP COLLAPSIBLE SIDEBAR (Threads) ── */}
       <aside
         className={`hidden md:flex flex-col border-r shrink-0 transition-all duration-200 ${
           isSidebarOpen ? 'w-64' : 'w-0 overflow-hidden border-none'
@@ -434,7 +449,7 @@ export default function Chat() {
           </button>
         </div>
 
-        {/* New Thread CTA */}
+        {/* New Thread Button */}
         <div className="p-3 shrink-0">
           <button
             onClick={startNewChat}
@@ -447,7 +462,7 @@ export default function Chat() {
           </button>
         </div>
 
-        {/* Sessions / Threads List */}
+        {/* Sessions List */}
         <div className="flex-1 overflow-y-auto px-3 py-2 space-y-1">
           <div className="text-[10px] uppercase font-bold text-stone-400 px-2 py-1 tracking-wider">
             Conversations ({sessions.length})
@@ -492,11 +507,11 @@ export default function Chat() {
           )}
         </div>
 
-        {/* Sidebar Footer: Analytics Trigger & Account */}
-        <div className="p-3 border-t shrink-0 space-y-2" style={{ borderColor: 'var(--ln)', background: '#F6F3EC' }}>
+        {/* Sidebar Footer: Savings & Analytics Button */}
+        <div className="p-3 border-t shrink-0" style={{ borderColor: 'var(--ln)', background: '#F6F3EC' }}>
           <button
             onClick={() => setShowAnalytics(true)}
-            className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold border transition hover:bg-white"
+            className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold border transition hover:bg-white shadow-xs"
             style={{ borderColor: 'var(--ln)', background: '#FFFFFF', color: 'var(--ink)' }}
           >
             <div className="flex items-center gap-2">
@@ -521,7 +536,7 @@ export default function Chat() {
           }}
         >
           <div className="flex items-center gap-2 sm:gap-3">
-            {/* Sidebar toggle for desktop */}
+            {/* Sidebar toggle for desktop when collapsed */}
             {!isSidebarOpen && (
               <button
                 onClick={() => setIsSidebarOpen(true)}
@@ -533,16 +548,16 @@ export default function Chat() {
               </button>
             )}
 
-            {/* Logo on mobile / when sidebar collapsed */}
+            {/* Logo on mobile / collapsed */}
             <Link to="/" className="md:hidden flex items-center gap-1.5 text-inherit no-underline">
               <i style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#E4583A', display: 'inline-block' }} />
               <span className="sf text-xl tracking-tight">TokenWise</span>
             </Link>
 
-            {/* Mobile / Quick New Chat */}
+            {/* Quick New Chat Button */}
             <button
               onClick={startNewChat}
-              title="New Chat"
+              title="Start New Thread"
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg border transition hover:bg-stone-100"
               style={{
                 borderColor: 'var(--ln)',
@@ -554,7 +569,7 @@ export default function Chat() {
               <span className="font-medium hidden sm:inline">New</span>
             </button>
 
-            {/* Mobile / All Threads Drawer Toggle */}
+            {/* All Threads Drawer Toggle */}
             <button
               onClick={() => setShowHistory(true)}
               title="View all conversation threads"
@@ -616,7 +631,7 @@ export default function Chat() {
           </div>
         </header>
 
-        {/* Current Thread Banner (if named) */}
+        {/* Current Thread Banner */}
         {activeSessionObj && activeSessionObj.title !== 'New Conversation' && (
           <div
             className="px-6 py-2 border-b flex items-center justify-between text-xs text-stone-500 bg-white shrink-0"
@@ -637,8 +652,15 @@ export default function Chat() {
           </div>
         )}
 
-        {/* Chat Messages */}
-        <ChatWindow messages={messages} isStreaming={isStreaming} onPromptClick={(p) => setInputText(p)} />
+        {/* Chat Window with prompt click handler */}
+        <ChatWindow
+          messages={messages}
+          isStreaming={isStreaming}
+          onPromptClick={(promptText) => {
+            setInputText(promptText);
+            textareaRef.current?.focus();
+          }}
+        />
 
         {/* Bottom Input Area */}
         <div

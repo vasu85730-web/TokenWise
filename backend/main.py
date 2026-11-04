@@ -336,6 +336,15 @@ def list_models() -> ModelsResponse:
 # ---------------------------------------------------------------------------
 
 
+def _to_iso(dt) -> str:
+    """Safely convert a datetime or string to ISO-8601 string."""
+    if not dt:
+        return ""
+    if hasattr(dt, "isoformat"):
+        return dt.isoformat()
+    return str(dt)
+
+
 @api_router.get(
     "/chat/history",
     response_model=List[ChatMessageOut],
@@ -362,7 +371,7 @@ def chat_history(
             model_used=row.model_used,
             tokens_used=row.tokens_used,
             cost_paise=row.cost_paise,
-            created_at=row.created_at.isoformat() if row.created_at else "",
+            created_at=_to_iso(row.created_at),
         )
         for row in rows
     ]
@@ -392,10 +401,10 @@ def list_chat_sessions(
             sessions_map[sid] = {
                 "session_id": sid,
                 "title": "",
-                "created_at": m.created_at.isoformat() if m.created_at else "",
+                "created_at": _to_iso(m.created_at),
                 "message_count": 0,
                 "last_model": m.model_used or "auto",
-                "last_updated": m.created_at,
+                "last_updated": _to_iso(m.created_at),
             }
         sessions_map[sid]["message_count"] += 1
         if m.model_used:
@@ -404,11 +413,11 @@ def list_chat_sessions(
             preview = m.content.strip().split("\n")[0]
             sessions_map[sid]["title"] = preview[:45] + ("..." if len(preview) > 45 else "")
         if m.created_at:
-            sessions_map[sid]["last_updated"] = m.created_at
+            sessions_map[sid]["last_updated"] = _to_iso(m.created_at)
 
     sorted_sessions = sorted(
         sessions_map.values(),
-        key=lambda s: s.get("last_updated") or datetime.min.replace(tzinfo=timezone.utc),
+        key=lambda s: s.get("last_updated") or "",
         reverse=True,
     )
     return [
@@ -500,7 +509,7 @@ def get_usage_analytics(
                 "model": m.model_used or "auto",
                 "tokens": m.tokens_used,
                 "cost_inr": round(m.cost_paise / 100.0, 2),
-                "created_at": m.created_at.isoformat() if m.created_at else "",
+                "created_at": _to_iso(m.created_at),
             })
 
     total_cost_inr = round(total_cost_paise / 100.0, 2)
