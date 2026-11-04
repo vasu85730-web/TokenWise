@@ -18,6 +18,7 @@ from sqlalchemy import (
     String,
     Text,
     create_engine,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -28,6 +29,10 @@ DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./tokenwise.db")
 # Normalize PostgreSQL scheme for SQLAlchemy 2.0
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+# On Vercel Serverless, the root filesystem is read-only. Use /tmp for SQLite fallback.
+if (os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME")) and DATABASE_URL.startswith("sqlite"):
+    DATABASE_URL = "sqlite:////tmp/tokenwise.db"
 
 # ---------------------------------------------------------------------------
 # Engine & session factory
@@ -97,6 +102,7 @@ class ChatMessage(Base):
 
     id: str = Column(String(36), primary_key=True, default=_new_uuid)
     user_id: str = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
+    session_id: str = Column(String(64), nullable=False, default="default", index=True)
     role: str = Column(String(20), nullable=False)          # "user" | "assistant"
     content: str = Column(Text, nullable=False)
     model_used: str = Column(String(120), nullable=False, default="")
@@ -105,7 +111,7 @@ class ChatMessage(Base):
     created_at: datetime = Column(DateTime(timezone=True), default=_utcnow)
 
     def __repr__(self) -> str:  # pragma: no cover
-        return f"<ChatMessage id={self.id} role={self.role} user_id={self.user_id}>"
+        return f"<ChatMessage id={self.id} session_id={self.session_id} role={self.role} user_id={self.user_id}>"
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +125,20 @@ def init_db() -> None:
     Called once at application startup via the FastAPI lifespan hook.
     """
     Base.metadata.create_all(bind=engine)
+    # Graceful migration for existing SQLite DBs to add session_id
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("ALTER TABLE chat_messages ADD COLUMN session_id VARCHAR(64) DEFAULT 'default'"))
+            conn.commit()
+    except Exception:
+        pass
+
+
+# Auto-initialize tables immediately so serverless cold-starts are always ready
+try:
+    init_db()
+except Exception:
+    pass
 
 
 def get_db():

@@ -67,6 +67,10 @@ class ChatRequest(BaseModel):
     """Payload for ``POST /chat/stream``."""
 
     prompt: str = Field(..., min_length=1, description="The new user message / question.")
+    session_id: Optional[str] = Field(
+        default="default",
+        description="Conversation thread identifier.",
+    )
     model: Optional[str] = Field(
         default=None,
         description="Explicit model override (e.g. 'openai/gpt-4o').  "
@@ -103,7 +107,7 @@ class ModelsResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Chat history schema
+# Chat history & session schemas
 # ---------------------------------------------------------------------------
 
 
@@ -111,6 +115,7 @@ class ChatMessageOut(BaseModel):
     """A single stored chat turn returned by ``GET /chat/history``."""
 
     id: str
+    session_id: str = "default"
     role: str
     content: str
     model_used: str
@@ -119,3 +124,32 @@ class ChatMessageOut(BaseModel):
     created_at: str  # ISO-8601 string for JSON serialisation simplicity
 
     model_config = ConfigDict(from_attributes=True, protected_namespaces=())
+
+
+class ChatSessionOut(BaseModel):
+    """Metadata for a conversation thread returned by ``GET /chat/sessions``."""
+
+    session_id: str
+    title: str
+    created_at: str
+    message_count: int
+    last_model: str
+
+
+# ---------------------------------------------------------------------------
+# Analytics & Savings schemas
+# ---------------------------------------------------------------------------
+
+
+class AnalyticsSummaryOut(BaseModel):
+    """Aggregated usage and financial savings returned by ``GET /analytics/usage``."""
+
+    total_tokens: int
+    total_cost_paise: int
+    total_cost_inr: float
+    total_queries: int
+    savings_inr: float
+    subscription_cost_inr: float = 1680.0
+    free_tier_queries: int = 0
+    model_breakdown: List[dict]
+    recent_activity: List[dict]

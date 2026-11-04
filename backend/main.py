@@ -18,11 +18,11 @@ import json
 import os
 import uuid
 from contextlib import asynccontextmanager
-from datetime import timedelta
-from typing import AsyncGenerator, List
+from datetime import datetime, timedelta, timezone
+from typing import AsyncGenerator, List, Optional
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -42,8 +42,10 @@ from database import (
     init_db,
 )
 from models import (
+    AnalyticsSummaryOut,
     ChatMessageOut,
     ChatRequest,
+    ChatSessionOut,
     LoginRequest,
     ModelInfo,
     ModelsResponse,
@@ -86,14 +88,16 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS – allow the Vite dev server and the production frontend
+# CORS – allow all origins in production for Vercel preview / custom domains
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+api_router = APIRouter()
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -132,7 +136,7 @@ def _build_messages(chat_history: List[dict], new_prompt: str) -> list:
 # ---------------------------------------------------------------------------
 
 
-@app.post(
+@api_router.post(
     "/auth/register",
     response_model=TokenResponse,
     status_code=status.HTTP_201_CREATED,
@@ -179,7 +183,7 @@ def register(body: RegisterRequest, db: Session = Depends(get_db)) -> TokenRespo
     return TokenResponse(access_token=token, token_type="bearer")
 
 
-@app.post(
+@api_router.post(
     "/auth/login",
     response_model=TokenResponse,
     tags=["Auth"],
@@ -215,7 +219,7 @@ def login(body: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse:
 # ---------------------------------------------------------------------------
 
 
-@app.get(
+@api_router.get(
     "/wallet/balance",
     response_model=WalletResponse,
     tags=["Wallet"],
@@ -233,7 +237,7 @@ def get_balance(current_user: User = Depends(get_current_user)) -> WalletRespons
     return WalletResponse(balance_paise=current_user.balance_paise)
 
 
-@app.post(
+@api_router.post(
     "/wallet/topup",
     response_model=WalletResponse,
     tags=["Wallet"],
@@ -313,7 +317,7 @@ _MODEL_CATALOGUE: List[ModelInfo] = [
 ]
 
 
-@app.get(
+@api_router.get(
     "/models",
     response_model=ModelsResponse,
     tags=["Models"],
@@ -332,37 +336,27 @@ def list_models() -> ModelsResponse:
 # ---------------------------------------------------------------------------
 
 
-@app.get(
+@api_router.get(
     "/chat/history",
     response_model=List[ChatMessageOut],
     tags=["Chat"],
-    summary="Retrieve the last 50 chat messages",
+    summary="Retrieve chat messages for the current user or session",
 )
 def chat_history(
+    session_id: Optional[str] = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> List[ChatMessageOut]:
-    """Return the 50 most recent chat turns for the authenticated user.
-
-    Args:
-        current_user: Injected authenticated user.
-        db:           Injected database session.
-
-    Returns:
-        List of ``ChatMessageOut`` objects ordered oldest-first.
-    """
-    rows = (
-        db.query(ChatMessage)
-        .filter(ChatMessage.user_id == current_user.id)
-        .order_by(ChatMessage.created_at.desc())
-        .limit(100)
-        .all()
-    )
-    # Reverse to return chronological order
+    """Return chat turns for the authenticated user, optionally scoped to a session_id."""
+    query = db.query(ChatMessage).filter(ChatMessage.user_id == current_user.id)
+    if session_id:
+        query = query.filter(ChatMessage.session_id == session_id)
+    rows = query.order_by(ChatMessage.created_at.desc()).limit(150).all()
     rows = list(reversed(rows))
     return [
         ChatMessageOut(
             id=row.id,
+            session_id=getattr(row, "session_id", "default") or "default",
             role=row.role,
             content=row.content,
             model_used=row.model_used,
@@ -374,19 +368,156 @@ def chat_history(
     ]
 
 
+@api_router.get(
+    "/chat/sessions",
+    response_model=List[ChatSessionOut],
+    tags=["Chat"],
+    summary="List all distinct conversation threads for the user",
+)
+def list_chat_sessions(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> List[ChatSessionOut]:
+    """Return distinct chat sessions with auto-generated title and stats."""
+    messages = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.user_id == current_user.id)
+        .order_by(ChatMessage.created_at.asc())
+        .all()
+    )
+    sessions_map: dict[str, dict] = {}
+    for m in messages:
+        sid = getattr(m, "session_id", "default") or "default"
+        if sid not in sessions_map:
+            sessions_map[sid] = {
+                "session_id": sid,
+                "title": "",
+                "created_at": m.created_at.isoformat() if m.created_at else "",
+                "message_count": 0,
+                "last_model": m.model_used or "auto",
+                "last_updated": m.created_at,
+            }
+        sessions_map[sid]["message_count"] += 1
+        if m.model_used:
+            sessions_map[sid]["last_model"] = m.model_used
+        if not sessions_map[sid]["title"] and m.role == "user":
+            preview = m.content.strip().split("\n")[0]
+            sessions_map[sid]["title"] = preview[:45] + ("..." if len(preview) > 45 else "")
+        if m.created_at:
+            sessions_map[sid]["last_updated"] = m.created_at
+
+    sorted_sessions = sorted(
+        sessions_map.values(),
+        key=lambda s: s.get("last_updated") or datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )
+    return [
+        ChatSessionOut(
+            session_id=s["session_id"],
+            title=s["title"] or f"Chat {s['session_id'][:8]}",
+            created_at=s["created_at"],
+            message_count=s["message_count"],
+            last_model=s["last_model"],
+        )
+        for s in sorted_sessions
+    ]
+
+
 @api_router.delete(
     "/chat/history",
     tags=["Chat"],
-    summary="Clear all chat history for the authenticated user",
+    summary="Clear all chat history or a specific session for the authenticated user",
 )
 def clear_chat_history(
+    session_id: Optional[str] = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Delete all stored messages for the current user."""
-    db.query(ChatMessage).filter(ChatMessage.user_id == current_user.id).delete()
+    """Delete stored messages for the current user or a specific session."""
+    query = db.query(ChatMessage).filter(ChatMessage.user_id == current_user.id)
+    if session_id:
+        query = query.filter(ChatMessage.session_id == session_id)
+        query.delete()
+        db.commit()
+        return {"status": "ok", "message": f"Session '{session_id}' cleared successfully."}
+    query.delete()
     db.commit()
-    return {"status": "ok", "message": "Chat history cleared successfully."}
+    return {"status": "ok", "message": "All chat history cleared successfully."}
+
+
+@api_router.get(
+    "/analytics/usage",
+    response_model=AnalyticsSummaryOut,
+    tags=["Analytics"],
+    summary="Get aggregated usage, cost, and savings comparison",
+)
+def get_usage_analytics(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AnalyticsSummaryOut:
+    """Calculate total token consumption, money spent, and savings vs $20/mo subscription."""
+    messages = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.user_id == current_user.id)
+        .order_by(ChatMessage.created_at.desc())
+        .all()
+    )
+
+    total_tokens = 0
+    total_cost_paise = 0
+    total_queries = 0
+    free_tier_queries = 0
+    model_stats: dict[str, dict] = {}
+    recent_activity: list[dict] = []
+
+    for m in messages:
+        if m.role == "assistant":
+            total_tokens += m.tokens_used
+            total_cost_paise += m.cost_paise
+            model = m.model_used or "auto"
+            if "free" in model.lower() or m.cost_paise == 0:
+                free_tier_queries += 1
+
+            if model not in model_stats:
+                model_stats[model] = {
+                    "model": model,
+                    "count": 0,
+                    "tokens": 0,
+                    "cost_paise": 0,
+                    "cost_inr": 0.0,
+                }
+            model_stats[model]["count"] += 1
+            model_stats[model]["tokens"] += m.tokens_used
+            model_stats[model]["cost_paise"] += m.cost_paise
+            model_stats[model]["cost_inr"] = round(model_stats[model]["cost_paise"] / 100.0, 2)
+        elif m.role == "user":
+            total_queries += 1
+
+    for m in messages[:25]:
+        if m.role == "assistant":
+            recent_activity.append({
+                "id": m.id,
+                "model": m.model_used or "auto",
+                "tokens": m.tokens_used,
+                "cost_inr": round(m.cost_paise / 100.0, 2),
+                "created_at": m.created_at.isoformat() if m.created_at else "",
+            })
+
+    total_cost_inr = round(total_cost_paise / 100.0, 2)
+    subscription_cost = 1680.0
+    savings = round(max(0.0, subscription_cost - total_cost_inr), 2)
+
+    return AnalyticsSummaryOut(
+        total_tokens=total_tokens,
+        total_cost_paise=total_cost_paise,
+        total_cost_inr=total_cost_inr,
+        total_queries=total_queries,
+        savings_inr=savings,
+        subscription_cost_inr=subscription_cost,
+        free_tier_queries=free_tier_queries,
+        model_breakdown=list(model_stats.values()),
+        recent_activity=recent_activity,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -394,7 +525,7 @@ def clear_chat_history(
 # ---------------------------------------------------------------------------
 
 
-@app.post(
+@api_router.post(
     "/chat/stream",
     tags=["Chat"],
     summary="Stream an LLM response (SSE)",
@@ -449,6 +580,7 @@ async def chat_stream(
     api_key: str = os.getenv("OPENROUTER_API_KEY", "")
     user_id: str = current_user.id
     user_prompt: str = body.prompt
+    session_id: str = body.session_id or "default"
 
     # ------------------------------------------------------------------
     # 4. Define the async SSE generator
@@ -464,7 +596,7 @@ async def chat_stream(
         usage_info: dict | None = None
 
         # ---- model info event ----------------------------------------
-        yield f"data: {json.dumps({'type': 'model_info', 'model': model_id, 'tier': tier})}\n\n"
+        yield f"data: {json.dumps({'type': 'model_info', 'model': model_id, 'tier': tier, 'session_id': session_id})}\n\n"
 
         # ---- stream tokens -------------------------------------------
         try:
@@ -500,6 +632,7 @@ async def chat_stream(
                     ChatMessage(
                         id=str(uuid.uuid4()),
                         user_id=user_id,
+                        session_id=session_id,
                         role="user",
                         content=user_prompt,
                         model_used=model_id,
@@ -513,6 +646,7 @@ async def chat_stream(
                     ChatMessage(
                         id=str(uuid.uuid4()),
                         user_id=user_id,
+                        session_id=session_id,
                         role="assistant",
                         content=assistant_content,
                         model_used=model_id,
@@ -555,7 +689,12 @@ async def chat_stream(
 # ---------------------------------------------------------------------------
 
 
-@app.get("/health", tags=["System"], summary="Health check")
+@api_router.get("/health", tags=["System"], summary="Health check")
 def health() -> dict:
     """Return a simple liveness probe response."""
     return {"status": "ok", "service": "tokenwise-api"}
+
+
+# Include routes under both / and /api for seamless local and Vercel routing
+app.include_router(api_router)
+app.include_router(api_router, prefix="/api")

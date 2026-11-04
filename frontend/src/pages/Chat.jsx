@@ -6,21 +6,43 @@ import ModelSelector from '../components/ModelSelector.jsx';
 import WalletBadge from '../components/WalletBadge.jsx';
 import TopUpModal from '../components/TopUpModal.jsx';
 import HistoryDrawer from '../components/HistoryDrawer.jsx';
-import { LogOut, Send, Plus, Clock } from 'lucide-react';
+import AnalyticsModal from '../components/AnalyticsModal.jsx';
+import {
+  LogOut,
+  Send,
+  Plus,
+  Clock,
+  TrendingUp,
+  MessageSquare,
+  Trash2,
+  Menu,
+  ChevronLeft,
+  Sparkles,
+} from 'lucide-react';
 import { Link } from 'react-router-dom';
 
 export default function Chat() {
   const { token, user, logout } = useAuth();
+  const accountEmail = user?.email || user?.sub || '';
+
+  // Active chat state
+  const [activeSessionId, setActiveSessionId] = useState(() => {
+    return localStorage.getItem(`tw_active_session_${accountEmail}`) || `s_${Date.now()}`;
+  });
+  const [sessions, setSessions] = useState([]);
   const [messages, setMessages] = useState([]);
   const [inputText, setInputText] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [selectedModel, setSelectedModel] = useState('auto');
   const [balancePaise, setBalancePaise] = useState(0);
+
+  // Modals & Panels
   const [showTopUp, setShowTopUp] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
-  const textareaRef = useRef(null);
+  const [showAnalytics, setShowAnalytics] = useState(false);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
 
-  const accountEmail = user?.email || user?.sub || '';
+  const textareaRef = useRef(null);
 
   // 1. Fetch wallet balance
   const fetchBalance = useCallback(async () => {
@@ -32,12 +54,37 @@ export default function Chat() {
     }
   }, []);
 
-  // 2. Fetch stored chat history for this specific account
-  const fetchChatHistory = useCallback(async () => {
+  // 2. Fetch conversation sessions
+  const fetchSessions = useCallback(async () => {
     if (!accountEmail) return;
     try {
-      const res = await client.get('/chat/history');
+      const res = await client.get('/chat/sessions');
       if (Array.isArray(res.data) && res.data.length > 0) {
+        setSessions(res.data);
+        localStorage.setItem(`tw_sessions_${accountEmail}`, JSON.stringify(res.data));
+        return res.data;
+      }
+    } catch (err) {
+      console.warn('Backend sessions fetch failed, using local cache', err);
+    }
+
+    // Fallback: restore from account-scoped cache
+    try {
+      const cached = JSON.parse(localStorage.getItem(`tw_sessions_${accountEmail}`) || '[]');
+      if (Array.isArray(cached) && cached.length > 0) {
+        setSessions(cached);
+        return cached;
+      }
+    } catch {}
+    return [];
+  }, [accountEmail]);
+
+  // 3. Fetch messages for active session
+  const fetchSessionMessages = useCallback(async (sessionId) => {
+    if (!accountEmail || !sessionId) return;
+    try {
+      const res = await client.get(`/chat/history?session_id=${sessionId}`);
+      if (Array.isArray(res.data)) {
         const formatted = res.data.map((m) => ({
           id: m.id,
           role: m.role,
@@ -46,28 +93,48 @@ export default function Chat() {
           tokens_used: m.tokens_used,
           cost_paise: m.cost_paise,
           created_at: m.created_at,
+          session_id: m.session_id || sessionId,
         }));
         setMessages(formatted);
-        localStorage.setItem(`tw_history_${accountEmail}`, JSON.stringify(formatted));
+        localStorage.setItem(`tw_msgs_${accountEmail}_${sessionId}`, JSON.stringify(formatted));
         return;
       }
     } catch (err) {
-      console.warn('Backend history fetch failed, using local cache', err);
+      console.warn(`Failed to fetch history for ${sessionId}, checking local cache`, err);
     }
 
-    // Fallback: restore from account-scoped cache if serverless DB cold-started
+    // Fallback: local cache for this session
     try {
-      const cached = JSON.parse(localStorage.getItem(`tw_history_${accountEmail}`) || '[]');
-      if (Array.isArray(cached) && cached.length > 0) {
+      const cached = JSON.parse(localStorage.getItem(`tw_msgs_${accountEmail}_${sessionId}`) || '[]');
+      if (Array.isArray(cached)) {
         setMessages(cached);
       }
     } catch {}
   }, [accountEmail]);
 
+  // Initial load
   useEffect(() => {
     fetchBalance();
-    fetchChatHistory();
-  }, [fetchBalance, fetchChatHistory]);
+    fetchSessions().then((loadedSessions) => {
+      // If we have an active session, load its messages
+      const currentId = localStorage.getItem(`tw_active_session_${accountEmail}`) || activeSessionId;
+      if (currentId) {
+        setActiveSessionId(currentId);
+        fetchSessionMessages(currentId);
+      } else if (loadedSessions && loadedSessions.length > 0) {
+        const firstId = loadedSessions[0].session_id;
+        setActiveSessionId(firstId);
+        fetchSessionMessages(firstId);
+      }
+    });
+  }, [fetchBalance, fetchSessions, fetchSessionMessages, accountEmail, activeSessionId]);
+
+  // Keep track of active session in storage
+  useEffect(() => {
+    if (accountEmail && activeSessionId) {
+      localStorage.setItem(`tw_active_session_${accountEmail}`, activeSessionId);
+    }
+  }, [accountEmail, activeSessionId]);
 
   // Auto-resize textarea
   useEffect(() => {
@@ -77,52 +144,139 @@ export default function Chat() {
     el.style.height = Math.min(el.scrollHeight, 180) + 'px';
   }, [inputText]);
 
+  // Start new conversation thread
   const startNewChat = () => {
     if (isStreaming) return;
-    // Don't wipe the DB history; start a fresh conversation screen
+    const newId = `s_${Date.now()}`;
+    setActiveSessionId(newId);
     setMessages([]);
     setInputText('');
+
+    // Prepend placeholder thread
+    const newSession = {
+      session_id: newId,
+      title: 'New Conversation',
+      created_at: new Date().toISOString(),
+      message_count: 0,
+      last_model: selectedModel,
+    };
+    setSessions((prev) => [newSession, ...prev]);
+    if (accountEmail) {
+      localStorage.setItem(`tw_active_session_${accountEmail}`, newId);
+    }
   };
 
-  const handleClearHistory = async () => {
+  // Switch to an existing thread
+  const switchSession = (sessionId) => {
+    if (isStreaming || sessionId === activeSessionId) return;
+    setActiveSessionId(sessionId);
+    fetchSessionMessages(sessionId);
+  };
+
+  // Delete a specific conversation thread
+  const handleDeleteSession = async (sessionId) => {
+    try {
+      await client.delete(`/chat/history?session_id=${sessionId}`);
+    } catch (err) {
+      console.warn(`Failed to delete session ${sessionId} on backend`, err);
+    }
+
+    const updated = sessions.filter((s) => s.session_id !== sessionId);
+    setSessions(updated);
+    if (accountEmail) {
+      localStorage.setItem(`tw_sessions_${accountEmail}`, JSON.stringify(updated));
+      localStorage.removeItem(`tw_msgs_${accountEmail}_${sessionId}`);
+    }
+
+    if (activeSessionId === sessionId) {
+      if (updated.length > 0) {
+        switchSession(updated[0].session_id);
+      } else {
+        startNewChat();
+      }
+    }
+  };
+
+  // Clear all history
+  const handleClearAllHistory = async () => {
     try {
       await client.delete('/chat/history');
     } catch (err) {
-      console.warn('Failed to delete history on backend', err);
+      console.warn('Failed to clear all history on backend', err);
     }
     setMessages([]);
+    setSessions([]);
     if (accountEmail) {
-      localStorage.removeItem(`tw_history_${accountEmail}`);
+      localStorage.removeItem(`tw_sessions_${accountEmail}`);
     }
+    startNewChat();
     setShowHistory(false);
   };
 
+  // Send message
   const handleSend = async () => {
     const text = inputText.trim();
     if (!text || isStreaming) return;
 
     setInputText('');
     const nowIso = new Date().toISOString();
+    const currentSessionId = activeSessionId || `s_${Date.now()}`;
 
     const userMsg = {
+      id: `u_${Date.now()}`,
       role: 'user',
       content: text,
       model: null,
       cost_paise: null,
       created_at: nowIso,
       tokens_used: 0,
+      session_id: currentSessionId,
     };
     const assistantMsg = {
+      id: `a_${Date.now()}`,
       role: 'assistant',
       content: '',
       model: null,
       cost_paise: null,
       created_at: nowIso,
       tokens_used: 0,
+      session_id: currentSessionId,
     };
 
     setMessages((prev) => [...prev, userMsg, assistantMsg]);
     setIsStreaming(true);
+
+    // Update session title if this is the first prompt in the thread
+    setSessions((prev) => {
+      const idx = prev.findIndex((s) => s.session_id === currentSessionId);
+      const titleSnippet = text.length > 40 ? text.slice(0, 40) + '...' : text;
+      if (idx !== -1) {
+        const next = [...prev];
+        next[idx] = {
+          ...next[idx],
+          title: next[idx].title === 'New Conversation' ? titleSnippet : next[idx].title,
+          message_count: (next[idx].message_count || 0) + 2,
+          last_model: selectedModel,
+        };
+        if (accountEmail) {
+          localStorage.setItem(`tw_sessions_${accountEmail}`, JSON.stringify(next));
+        }
+        return next;
+      } else {
+        const newEntry = {
+          session_id: currentSessionId,
+          title: titleSnippet,
+          created_at: nowIso,
+          message_count: 2,
+          last_model: selectedModel,
+        };
+        const next = [newEntry, ...prev];
+        if (accountEmail) {
+          localStorage.setItem(`tw_sessions_${accountEmail}`, JSON.stringify(next));
+        }
+        return next;
+      }
+    });
 
     const history = [...messages, userMsg].map((m) => ({
       role: m.role,
@@ -138,6 +292,7 @@ export default function Chat() {
         },
         body: JSON.stringify({
           prompt: text,
+          session_id: currentSessionId,
           model: selectedModel === 'auto' ? null : selectedModel,
           chat_history: history.slice(0, -1),
         }),
@@ -201,10 +356,9 @@ export default function Chat() {
               last.created_at = new Date().toISOString();
               next[next.length - 1] = last;
 
-              // Save to persistent per-account cache
               if (accountEmail) {
                 try {
-                  localStorage.setItem(`tw_history_${accountEmail}`, JSON.stringify(next));
+                  localStorage.setItem(`tw_msgs_${accountEmail}_${currentSessionId}`, JSON.stringify(next));
                 } catch {}
               }
               return next;
@@ -233,11 +387,10 @@ export default function Chat() {
     } finally {
       setIsStreaming(false);
       fetchBalance();
-      // Ensure the complete updated history is saved for this specific account
       setMessages((current) => {
         if (accountEmail && current.length > 0) {
           try {
-            localStorage.setItem(`tw_history_${accountEmail}`, JSON.stringify(current));
+            localStorage.setItem(`tw_msgs_${accountEmail}_${currentSessionId}`, JSON.stringify(current));
           } catch {}
         }
         return current;
@@ -252,182 +405,318 @@ export default function Chat() {
     }
   };
 
-  const totalUserTurns = messages.filter((m) => m.role === 'user').length;
+  const activeSessionObj = sessions.find((s) => s.session_id === activeSessionId);
 
   return (
-    <div className="flex flex-col h-screen overflow-hidden p" style={{ background: 'var(--bg)' }}>
-      {/* ── Header ── */}
-      <header
-        className="flex items-center justify-between px-6 py-3 shrink-0"
+    <div className="flex h-screen overflow-hidden" style={{ background: 'var(--bg)' }}>
+      {/* ── DESKTOP COLLAPSIBLE SIDEBAR (Threads & Navigation) ── */}
+      <aside
+        className={`hidden md:flex flex-col border-r shrink-0 transition-all duration-200 ${
+          isSidebarOpen ? 'w-64' : 'w-0 overflow-hidden border-none'
+        }`}
         style={{
           background: '#FBFAF6',
-          borderBottom: '1px solid var(--ln)',
+          borderColor: 'var(--ln)',
         }}
       >
-        <div className="flex items-center gap-3 sm:gap-4">
-          <Link
-            to="/"
-            className="flex items-center gap-2 text-inherit no-underline"
-            title="Go to Landing Page"
-          >
-            <i
-              style={{
-                width: '8px',
-                height: '8px',
-                borderRadius: '50%',
-                background: '#E4583A',
-                display: 'inline-block',
-              }}
-            />
-            <span className="sf text-2xl tracking-tight">TokenWise</span>
+        {/* Sidebar Header */}
+        <div className="p-4 border-b flex items-center justify-between shrink-0" style={{ borderColor: 'var(--ln)' }}>
+          <Link to="/" className="flex items-center gap-2 text-inherit no-underline">
+            <i style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#E4583A', display: 'inline-block' }} />
+            <span className="sf text-xl font-normal tracking-tight">TokenWise</span>
           </Link>
+          <button
+            onClick={() => setIsSidebarOpen(false)}
+            className="p-1 rounded text-stone-400 hover:text-stone-700 hover:bg-stone-100 transition"
+            title="Collapse Sidebar"
+          >
+            <ChevronLeft size={16} />
+          </button>
+        </div>
 
-          {/* New Chat */}
+        {/* New Thread CTA */}
+        <div className="p-3 shrink-0">
           <button
             onClick={startNewChat}
-            title="New Chat"
-            className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-md border transition hover:bg-stone-100"
-            style={{
-              borderColor: 'var(--ln)',
-              background: '#F6F3EC',
-              color: 'var(--ink)',
-            }}
+            disabled={isStreaming}
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold rounded-xl text-white transition shadow-sm hover:opacity-95"
+            style={{ background: 'var(--ink)' }}
           >
             <Plus size={14} />
-            <span className="hidden sm:inline font-medium">New chat</span>
+            <span>New Thread</span>
           </button>
+        </div>
 
-          {/* Account Chat History Toggle */}
+        {/* Sessions / Threads List */}
+        <div className="flex-1 overflow-y-auto px-3 py-2 space-y-1">
+          <div className="text-[10px] uppercase font-bold text-stone-400 px-2 py-1 tracking-wider">
+            Conversations ({sessions.length})
+          </div>
+
+          {sessions.length === 0 ? (
+            <div className="text-center py-8 text-xs text-stone-400">
+              No threads yet.<br />Click New Thread above!
+            </div>
+          ) : (
+            sessions.map((s) => {
+              const isActive = s.session_id === activeSessionId;
+              return (
+                <div
+                  key={s.session_id}
+                  onClick={() => switchSession(s.session_id)}
+                  className={`group flex items-center justify-between px-2.5 py-2 rounded-lg text-xs cursor-pointer transition ${
+                    isActive
+                      ? 'bg-stone-200/80 font-semibold text-stone-900 shadow-xs'
+                      : 'text-stone-600 hover:bg-stone-100 hover:text-stone-900'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0 pr-1">
+                    <MessageSquare size={13} className={isActive ? 'text-orange-600' : 'text-stone-400'} />
+                    <span className="truncate">{s.title || 'Conversation'}</span>
+                  </div>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (confirm(`Delete thread "${s.title || 'Untitled'}"?`)) {
+                        handleDeleteSession(s.session_id);
+                      }
+                    }}
+                    className="p-1 rounded text-stone-400 hover:text-red-600 opacity-0 group-hover:opacity-100 transition"
+                    title="Delete thread"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Sidebar Footer: Analytics Trigger & Account */}
+        <div className="p-3 border-t shrink-0 space-y-2" style={{ borderColor: 'var(--ln)', background: '#F6F3EC' }}>
           <button
-            onClick={() => setShowHistory(true)}
-            title="View chat history for this account"
-            className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-md border transition hover:bg-stone-100"
-            style={{
-              borderColor: 'var(--ln)',
-              background: '#F6F3EC',
-              color: 'var(--ink)',
-            }}
+            onClick={() => setShowAnalytics(true)}
+            className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold border transition hover:bg-white"
+            style={{ borderColor: 'var(--ln)', background: '#FFFFFF', color: 'var(--ink)' }}
           >
-            <Clock size={13} style={{ color: 'var(--ac)' }} />
-            <span className="font-medium hidden sm:inline">History</span>
-            {totalUserTurns > 0 && (
-              <span
-                className="px-1.5 py-0.2 rounded-full text-[10px] mn font-bold"
-                style={{ background: 'var(--ink)', color: 'var(--bg)' }}
+            <div className="flex items-center gap-2">
+              <TrendingUp size={14} style={{ color: 'var(--ac)' }} />
+              <span>Savings & Analytics</span>
+            </div>
+            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800">
+              ₹1,680+ Saved
+            </span>
+          </button>
+        </div>
+      </aside>
+
+      {/* ── MAIN CHAT WORKSPACE ── */}
+      <div className="flex-1 flex flex-col h-screen overflow-hidden">
+        {/* Top Header */}
+        <header
+          className="flex items-center justify-between px-4 sm:px-6 py-3 shrink-0"
+          style={{
+            background: '#FBFAF6',
+            borderBottom: '1px solid var(--ln)',
+          }}
+        >
+          <div className="flex items-center gap-2 sm:gap-3">
+            {/* Sidebar toggle for desktop */}
+            {!isSidebarOpen && (
+              <button
+                onClick={() => setIsSidebarOpen(true)}
+                className="hidden md:flex p-1.5 rounded-lg border text-stone-500 hover:text-black hover:bg-stone-100 transition"
+                style={{ borderColor: 'var(--ln)' }}
+                title="Open Sidebar"
               >
-                {totalUserTurns}
-              </span>
+                <Menu size={16} />
+              </button>
             )}
-          </button>
-        </div>
 
-        <div className="flex items-center gap-2.5 sm:gap-3">
-          <ModelSelector selected={selectedModel} onChange={setSelectedModel} />
-          <WalletBadge balancePaise={balancePaise} onTopUp={() => setShowTopUp(true)} />
-          <button
-            onClick={logout}
-            title="Logout"
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition hover:opacity-80"
-            style={{
-              borderColor: 'var(--ln)',
-              background: '#FBFAF6',
-              color: 'var(--mu)',
-            }}
-          >
-            <LogOut size={13} />
-            <span className="hidden sm:inline">Logout</span>
-          </button>
-        </div>
-      </header>
+            {/* Logo on mobile / when sidebar collapsed */}
+            <Link to="/" className="md:hidden flex items-center gap-1.5 text-inherit no-underline">
+              <i style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#E4583A', display: 'inline-block' }} />
+              <span className="sf text-xl tracking-tight">TokenWise</span>
+            </Link>
 
-      {/* ── Chat messages container ── */}
-      <ChatWindow messages={messages} isStreaming={isStreaming} />
-
-      {/* ── Input bar ── */}
-      <div
-        className="shrink-0 px-4 py-4"
-        style={{
-          background: 'var(--bg)',
-          borderTop: '1px solid var(--ln)',
-        }}
-      >
-        {balancePaise < 10 && balancePaise > 0 && (
-          <p className="text-xs mb-2 text-center" style={{ color: 'var(--ac)' }}>
-            ⚠️ Low balance! Please{' '}
-            <button onClick={() => setShowTopUp(true)} className="underline font-semibold">
-              top up
-            </button>{' '}
-            to continue chatting.
-          </p>
-        )}
-
-        <div className="max-w-3xl mx-auto">
-          <div
-            className="flex items-end gap-2 p-2 rounded-2xl transition"
-            style={{
-              background: '#FBFAF6',
-              border: '1px solid var(--ln)',
-              boxShadow: '0 2px 12px rgba(20, 19, 15, 0.05)',
-            }}
-          >
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder="Ask anything… (Enter to send, Shift+Enter for newline)"
-              disabled={isStreaming}
-              className="flex-1 resize-none overflow-y-auto px-3 py-2 bg-transparent text-sm focus:outline-none leading-relaxed"
-              style={{
-                color: 'var(--ink)',
-                maxHeight: '180px',
-              }}
-            />
+            {/* Mobile / Quick New Chat */}
             <button
-              onClick={handleSend}
-              disabled={isStreaming || !inputText.trim()}
-              className="shrink-0 w-10 h-10 rounded-xl flex items-center justify-center transition disabled:opacity-40"
+              onClick={startNewChat}
+              title="New Chat"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg border transition hover:bg-stone-100"
               style={{
-                background: 'var(--ink)',
-                color: 'var(--bg)',
+                borderColor: 'var(--ln)',
+                background: '#F6F3EC',
+                color: 'var(--ink)',
               }}
-              title="Send"
             >
-              {isStreaming ? (
-                <span className="w-4 h-4 border-2 border-stone-300 border-t-white rounded-full animate-spin" />
-              ) : (
-                <Send size={16} />
+              <Plus size={14} />
+              <span className="font-medium hidden sm:inline">New</span>
+            </button>
+
+            {/* Mobile / All Threads Drawer Toggle */}
+            <button
+              onClick={() => setShowHistory(true)}
+              title="View all conversation threads"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg border transition hover:bg-stone-100"
+              style={{
+                borderColor: 'var(--ln)',
+                background: '#F6F3EC',
+                color: 'var(--ink)',
+              }}
+            >
+              <Clock size={13} style={{ color: 'var(--ac)' }} />
+              <span className="font-medium hidden sm:inline">Threads</span>
+              {sessions.length > 0 && (
+                <span
+                  className="px-1.5 py-0.2 rounded-full text-[10px] mn font-bold"
+                  style={{ background: 'var(--ink)', color: 'var(--bg)' }}
+                >
+                  {sessions.length}
+                </span>
               )}
             </button>
+
+            {/* Analytics Dashboard CTA Button */}
+            <button
+              onClick={() => setShowAnalytics(true)}
+              title="View Usage & Savings Dashboard"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg border transition hover:opacity-90 font-medium"
+              style={{
+                borderColor: '#F0D4C5',
+                background: 'linear-gradient(135deg, #FFF7F2 0%, #FFFFFF 100%)',
+                color: '#9E2D11',
+              }}
+            >
+              <TrendingUp size={13} style={{ color: 'var(--ac)' }} />
+              <span className="hidden sm:inline">Savings</span>
+              <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-orange-100 text-orange-800">
+                Live
+              </span>
+            </button>
           </div>
+
+          {/* Right Header: Model, Wallet, Logout */}
+          <div className="flex items-center gap-2 sm:gap-3">
+            <ModelSelector selected={selectedModel} onChange={setSelectedModel} />
+            <WalletBadge balancePaise={balancePaise} onTopUp={() => setShowTopUp(true)} />
+            <button
+              onClick={logout}
+              title="Logout"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition hover:opacity-80"
+              style={{
+                borderColor: 'var(--ln)',
+                background: '#FBFAF6',
+                color: 'var(--mu)',
+              }}
+            >
+              <LogOut size={13} />
+              <span className="hidden sm:inline">Logout</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Current Thread Banner (if named) */}
+        {activeSessionObj && activeSessionObj.title !== 'New Conversation' && (
           <div
-            className="flex justify-between items-center text-[11px] mt-2 px-2"
-            style={{ color: 'var(--mu)' }}
+            className="px-6 py-2 border-b flex items-center justify-between text-xs text-stone-500 bg-white shrink-0"
+            style={{ borderColor: 'var(--ln)' }}
           >
-            <span>Account: {accountEmail || 'Guest'}</span>
-            <span>All turns saved in database</span>
+            <div className="flex items-center gap-2 truncate">
+              <span className="font-semibold text-stone-700 truncate">&ldquo;{activeSessionObj.title}&rdquo;</span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-stone-100 text-stone-600 font-mono">
+                {messages.length} turns
+              </span>
+            </div>
+            <button
+              onClick={startNewChat}
+              className="text-stone-400 hover:text-stone-700 text-[11px] underline shrink-0"
+            >
+              Start fresh
+            </button>
+          </div>
+        )}
+
+        {/* Chat Messages */}
+        <ChatWindow messages={messages} isStreaming={isStreaming} onPromptClick={(p) => setInputText(p)} />
+
+        {/* Bottom Input Area */}
+        <div
+          className="border-t px-4 sm:px-6 py-3 shrink-0"
+          style={{
+            borderColor: 'var(--ln)',
+            background: '#FBFAF6',
+          }}
+        >
+          <div className="max-w-3xl mx-auto">
+            <div
+              className="flex items-end gap-2 rounded-xl p-2 border transition-all shadow-xs focus-within:shadow-md"
+              style={{
+                background: '#FFFFFF',
+                borderColor: 'var(--ln)',
+              }}
+            >
+              <textarea
+                ref={textareaRef}
+                value={inputText}
+                onChange={(e) => setInputText(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder="Ask anything (streaming via free Nemotron 3.5)... [Shift+Enter for newline]"
+                rows={1}
+                disabled={isStreaming}
+                className="flex-1 resize-none overflow-y-auto px-3 py-2 bg-transparent text-sm focus:outline-none leading-relaxed"
+                style={{ color: 'var(--ink)' }}
+              />
+
+              <button
+                onClick={handleSend}
+                disabled={!inputText.trim() || isStreaming}
+                title="Send message"
+                className="p-2 rounded-lg text-white transition disabled:opacity-40 disabled:cursor-not-allowed hover:opacity-90 shrink-0"
+                style={{ background: 'var(--ac)' }}
+              >
+                <Send size={16} />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between mt-2 px-1 text-[11px] text-stone-500">
+              <div className="flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block" />
+                <span>Default free model: <strong>Nemotron 3.5 Lightning</strong> (₹0.00 / token)</span>
+              </div>
+              <span className="hidden sm:inline">Pay-as-you-go &bull; No monthly commitments</span>
+            </div>
           </div>
         </div>
       </div>
 
-      {/* ── Top-up modal ── */}
-      {showTopUp && (
-        <TopUpModal
-          onClose={() => setShowTopUp(false)}
-          onSuccess={(newBalance) => {
-            setBalancePaise(newBalance);
-            setShowTopUp(false);
-          }}
-        />
-      )}
+      {/* ── TOP UP MODAL ── */}
+      <TopUpModal
+        isOpen={showTopUp}
+        onClose={() => setShowTopUp(false)}
+        onSuccess={() => fetchBalance()}
+        currentBalancePaise={balancePaise}
+      />
 
-      {/* ── Chat history drawer ── */}
+      {/* ── MULTI-SESSION & HISTORY DRAWER ── */}
       <HistoryDrawer
         isOpen={showHistory}
         onClose={() => setShowHistory(false)}
+        sessions={sessions}
+        activeSessionId={activeSessionId}
+        onSelectSession={switchSession}
+        onNewSession={startNewChat}
+        onDeleteSession={handleDeleteSession}
         messages={messages}
-        onClearHistory={handleClearHistory}
+        onClearHistory={handleClearAllHistory}
+        onOpenAnalytics={() => setShowAnalytics(true)}
+      />
+
+      {/* ── USAGE ANALYTICS & SAVINGS DASHBOARD ── */}
+      <AnalyticsModal
+        isOpen={showAnalytics}
+        onClose={() => setShowAnalytics(false)}
+        messages={messages}
       />
     </div>
   );
