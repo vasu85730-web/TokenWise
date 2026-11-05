@@ -569,18 +569,27 @@ async def chat_stream(
 
     # ------------------------------------------------------------------
     # 2. Pre-flight balance check
+    # Free tier models (like Nemotron 3.5 Free) require zero balance.
     # ------------------------------------------------------------------
-    estimated_prompt_tokens: int = int(len(body.prompt.split()) * 1.3)
-    estimated_cost: int = estimate_max_cost_paise(model_id, estimated_prompt_tokens)
+    is_free_model: bool = (
+        "free" in model_id.lower()
+        or MODEL_PRICING.get(model_id, 1.0) == 0.0
+    )
 
-    if not check_balance(current_user, estimated_cost):
-        raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail=(
-                f"Insufficient balance. Estimated cost: ₹{estimated_cost / 100:.2f}. "
-                f"Current balance: ₹{current_user.balance_paise / 100:.2f}."
-            ),
-        )
+    if not is_free_model:
+        estimated_prompt_tokens: int = int(len(body.prompt.split()) * 1.3)
+        estimated_cost: int = estimate_max_cost_paise(model_id, estimated_prompt_tokens)
+
+        if not check_balance(current_user, estimated_cost):
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail=(
+                    f"Insufficient balance for paid model {model_id}. "
+                    f"Select '🟢 Auto — Nemotron Free' or 'Nemotron 3.5 Lightning (Free)' to chat with ₹0 balance, or top up your wallet."
+                ),
+            )
+    else:
+        estimated_cost = 0
 
     # ------------------------------------------------------------------
     # 3. Build message context
@@ -624,7 +633,7 @@ async def chat_stream(
         # ---- post-stream: deduct wallet & persist to DB --------------
         prompt_tokens: int = usage_info.get("prompt_tokens", estimated_prompt_tokens) if usage_info else estimated_prompt_tokens
         completion_tokens: int = usage_info.get("completion_tokens", 0) if usage_info else 0
-        actual_cost: int = calculate_actual_cost_paise(model_id, prompt_tokens, completion_tokens)
+        actual_cost: int = 0 if is_free_model else calculate_actual_cost_paise(model_id, prompt_tokens, completion_tokens)
         total_tokens: int = prompt_tokens + completion_tokens
         assistant_content: str = "".join(full_response)
 

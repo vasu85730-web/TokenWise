@@ -1,15 +1,27 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import client from '../api/client.js';
 import { X, CheckCircle } from 'lucide-react';
 
 const PRESETS = [50, 100, 200, 500];
 
-export default function TopUpModal({ onClose, onSuccess }) {
+export default function TopUpModal({ isOpen, onClose, onSuccess, currentBalancePaise = 0 }) {
   const [selected, setSelected] = useState(null);
   const [custom, setCustom] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
+
+  // Close on Escape key press
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
 
   const amount = selected ?? (custom !== '' ? parseFloat(custom) : null);
 
