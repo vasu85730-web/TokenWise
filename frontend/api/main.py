@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from typing import AsyncGenerator, List, Optional
 
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -542,6 +542,7 @@ def get_usage_analytics(
 )
 async def chat_stream(
     body: ChatRequest,
+    request: Request,
     current_user: User = Depends(get_current_user),
 ) -> StreamingResponse:
     """Auto-route the prompt, check wallet balance, then stream the LLM reply.
@@ -595,7 +596,8 @@ async def chat_stream(
     # 3. Build message context
     # ------------------------------------------------------------------
     messages = _build_messages(body.chat_history, body.prompt)
-    api_key: str = os.getenv("OPENROUTER_API_KEY", "")
+    custom_header_key: str = request.headers.get("x-openrouter-key", "").strip()
+    api_key: str = custom_header_key or os.getenv("OPENROUTER_API_KEY", "")
     user_id: str = current_user.id
     user_prompt: str = body.prompt
     session_id: str = body.session_id or "default"

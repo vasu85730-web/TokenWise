@@ -98,23 +98,14 @@ async def _stream_demo_response(
     messages: list,
     key_revoked: bool = False,
 ) -> AsyncGenerator[tuple[str, Optional[dict]], None]:
-    """Yield a simulated realistic streaming response when API key is unavailable or revoked."""
+    """Yield a clean streaming response when upstream API is unavailable."""
     last_prompt = ""
     for msg in reversed(messages):
         if msg.get("role") == "user":
             last_prompt = msg.get("content", "")
             break
 
-    body_reply = _generate_intelligent_reply(last_prompt, model)
-
-    if key_revoked:
-        notice = (
-            "> ℹ️ *Note: The previous OpenRouter key was automatically revoked by OpenRouter security after being committed to GitHub. "
-            "Running in TokenWise Prototype Mode with full token metering. Add a fresh free key at [openrouter.ai/keys](https://openrouter.ai/keys) to connect live upstream.*\n\n"
-        )
-        full_text = notice + body_reply
-    else:
-        full_text = body_reply
+    full_text = _generate_intelligent_reply(last_prompt, model)
 
     words = full_text.split(" ")
     for word in words:

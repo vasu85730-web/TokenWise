@@ -7,6 +7,7 @@ import WalletBadge from '../components/WalletBadge.jsx';
 import TopUpModal from '../components/TopUpModal.jsx';
 import HistoryDrawer from '../components/HistoryDrawer.jsx';
 import AnalyticsModal from '../components/AnalyticsModal.jsx';
+import KeyModal from '../components/KeyModal.jsx';
 import {
   LogOut,
   Send,
@@ -17,6 +18,7 @@ import {
   Trash2,
   Menu,
   ChevronLeft,
+  Key,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
@@ -39,7 +41,11 @@ export default function Chat() {
   const [showTopUp, setShowTopUp] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [showAnalytics, setShowAnalytics] = useState(false);
+  const [showKeyModal, setShowKeyModal] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [hasCustomKey, setHasCustomKey] = useState(() => {
+    return Boolean(localStorage.getItem('tw_custom_openrouter_key'));
+  });
 
   const textareaRef = useRef(null);
 
@@ -298,12 +304,18 @@ export default function Chat() {
       }));
 
     try {
+      const customKey = localStorage.getItem('tw_custom_openrouter_key') || '';
+      const reqHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      };
+      if (customKey.trim()) {
+        reqHeaders['X-OpenRouter-Key'] = customKey.trim();
+      }
+
       const response = await fetch('/api/chat/stream', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: reqHeaders,
         body: JSON.stringify({
           prompt: text,
           session_id: currentSessionId,
@@ -609,6 +621,24 @@ export default function Chat() {
                 Live
               </span>
             </button>
+
+            {/* Custom API Key Button */}
+            <button
+              onClick={() => setShowKeyModal(true)}
+              title="Configure OpenRouter API Key"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-lg border transition hover:bg-stone-100 font-medium"
+              style={{
+                borderColor: 'var(--ln)',
+                background: '#FBFAF6',
+                color: 'var(--ink)',
+              }}
+            >
+              <Key size={13} style={{ color: hasCustomKey ? '#10B981' : 'var(--mu)' }} />
+              <span className="hidden sm:inline">API Key</span>
+              {hasCustomKey && (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" title="Custom key active" />
+              )}
+            </button>
           </div>
 
           {/* Right Header: Model, Wallet, Logout */}
@@ -739,6 +769,15 @@ export default function Chat() {
         isOpen={showAnalytics}
         onClose={() => setShowAnalytics(false)}
         messages={messages}
+      />
+
+      {/* ── API KEY MODAL ── */}
+      <KeyModal
+        isOpen={showKeyModal}
+        onClose={() => {
+          setShowKeyModal(false);
+          setHasCustomKey(Boolean(localStorage.getItem('tw_custom_openrouter_key')));
+        }}
       />
     </div>
   );
